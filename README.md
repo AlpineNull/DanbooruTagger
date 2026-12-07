@@ -13,6 +13,9 @@ Windows desktop application for tagging anime-style images with **PixAI Tagger v
 ## Features
 
 - Three editable confidence groups: **HIGH**, **MEDIUM**, and **LOWEST**; configurable thresholds, blacklist, and tag copying.
+- **Local feedback (v0.7.4):** after analysis click **Zapisz korektę**, paste one complete final tag list and save. No manual HIGH/MEDIUM/LOWEST mapping is required. The opt-in `feedback/corrections.jsonl` schema v2 stores the original and reviewed tags, image SHA-256, raw scores by category (including below LOWEST), filtering stages, suggestions and timings. No image bytes, local image paths or account credentials are stored in the feedback record or uploaded. The correction can be saved after the analyzed image is deleted. Existing schema v1 records are retained.
+- Expanded advisory checks for conflicting tags, and suppression of automatically generated resolution/animation tags. The model weights and visible confidence thresholds are unchanged.
+- Known limitation: a saved correction cannot yet be edited in place. The application does not automatically retrain the model.
 - Local inference with PixAI Tagger v1.0; NVIDIA CUDA acceleration when available, with CPU fallback.
 - Danbooru metadata checks for tag existence, aliases, deprecated tags, and implications.
 - Character-variant suggestions, contextual warnings, and optional raw confidence exports.
@@ -52,7 +55,7 @@ A tag missing from an older snapshot is **not automatically considered nonexiste
 
 ## Privacy
 
-Image inference runs locally; the application does not upload the image to Danbooru. API operations can submit tag names and, if supplied for the optional artist check, the artist URL/name. An API key is stored locally using Windows DPAPI. Keep `settings.json`, `danbooru_api_key.bin`, caches, and local diagnostic exports out of public repositories.
+Image inference runs locally; the application does not upload the image to Danbooru. Manual review feedback is saved locally only when you click **Zapisz korektę**. The `feedback/` directory is ignored by Git and preserved during normal code-only updates. API operations can submit tag names and, if supplied for the optional artist check, the artist URL/name. An API key is stored locally using Windows DPAPI. Keep `settings.json`, `danbooru_api_key.bin`, caches, and local diagnostic exports out of public repositories.
 
 ## Credits and license
 

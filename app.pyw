@@ -1,4 +1,6 @@
 import gc
+import hashlib
+from io import BytesIO
 import json
 import os
 import re
@@ -11,6 +13,8 @@ from tkinter import filedialog, messagebox, ttk
 
 from credential_store import delete_secret, load_secret, save_secret, secret_exists
 from danbooru_client import DanbooruClient
+from feedback_store import append_feedback, build_feedback_record
+from quality_feedback import AUTO_TAGS, raw_scores_by_category, extra_conflict_warnings, multiple_subjects_or_views
 from quality_tools import validate_image_path, export_confidences, estimate_character_count
 
 APP_DIR = Path(__file__).resolve().parent
@@ -19,6 +23,8 @@ SETTINGS_PATH = APP_DIR / "settings.json"
 DANBOORU_CACHE_PATH = APP_DIR / "danbooru_cache.json"
 API_KEY_PATH = APP_DIR / "danbooru_api_key.bin"
 MODEL_ID = "pixai-labs/pixai-tagger-v1.0"
+APP_VERSION = "0.7.4"
+FEEDBACK_PATH = APP_DIR / "feedback" / "corrections.jsonl"
 
 # Windows named mutex used to keep the app single-instance.
 # The name intentionally does not contain the app version, so an updated build
@@ -195,7 +201,7 @@ def flatten_scores(results: dict, enabled_categories: dict) -> list[tuple[str, f
 
 
 def hide_resolution_autotags(items):
-    return [(tag, score) for tag, score in items if tag not in RESOLUTION_TAGS]
+    return [(tag, score) for tag, score in items if tag not in AUTO_TAGS]
 
 
 def apply_user_blacklist(items, blacklist):
@@ -216,7 +222,7 @@ def apply_deterministic_rules(items):
     if "multiple_views" in score_map and "solo" in score_map:
         score_map.pop("solo", None)
         removed.append("solo")
-    if "portrait" in score_map and "upper_body" in score_map:
+    if "portrait" in score_map and "upper_body" in score_map and not multiple_subjects_or_views(score_map):
         score_map.pop("upper_body", None)
         removed.append("upper_body")
 
@@ -284,12 +290,13 @@ MULTI_PERSON_TAGS = {
 
 COLOR_PREFIXES = {
     "aqua", "black", "blue", "brown", "green", "grey", "gray", "orange",
-    "pink", "purple", "red", "white", "yellow", "blonde",
+    "pink", "purple", "red", "white", "yellow", "blonde", "beige", "silver", "gold", "tan",
 }
 
 GREYSCALE_COLOR_EXCLUSIONS = {
     "black_and_white", "black_background", "white_background", "grey_background",
     "gray_background", "monochrome", "greyscale",
+    "white_border", "black_border", "grey_border", "gray_border", "white_text", "black_text",
 }
 
 BREAST_SIZE_TAGS = {
@@ -299,37 +306,30 @@ BREAST_SIZE_TAGS = {
 
 def suggested_translation_request(tags):
     tags = set(tags)
-    if "translation_request" in tags or "translated" in tags:
+    if "translation_request" in tags or "translated" in tags or "bilingual_text" in tags:
         return []
     detected = sorted(tags & NON_ENGLISH_TEXT_TAGS)
     return detected
 
 
-def find_conflict_warnings(tags):
+def find_conflict_warnings(tags, tag_info=None):
     tags = set(tags)
     warnings = []
     plural = sorted(tags & MULTI_PERSON_TAGS)
-    is_multi_subject_context = (
-        "multiple_views" in tags
-        or "comic" in tags
-        or any(tag.endswith("koma") for tag in tags)
-        or bool(plural)
-    )
+    is_multi_subject_context = multiple_subjects_or_views(tags)
     if not is_multi_subject_context and "heterochromia" not in tags and "multicolored_eyes" not in tags:
         eye_colors = sorted(tags & EYE_COLOR_TAGS)
         if len(eye_colors) > 1:
             warnings.append("kolory oczu: " + " / ".join(eye_colors))
 
     if not is_multi_subject_context:
-        if "short_hair" in tags and ("long_hair" in tags or "very_long_hair" in tags):
-            lengths = [x for x in ("short_hair", "long_hair", "very_long_hair") if x in tags]
-            warnings.append("długość włosów: " + " / ".join(lengths))
         breast_sizes = [x for x in ("flat_chest", "small_breasts", "medium_breasts", "large_breasts", "huge_breasts") if x in tags]
         if len(breast_sizes) > 1:
             warnings.append("rozmiar piersi: " + " / ".join(breast_sizes))
     if "solo" in tags and plural:
         warnings.append("solo / " + " / ".join(plural))
-    return warnings
+    warnings.extend(extra_conflict_warnings(tags, tag_info))
+    return list(dict.fromkeys(warnings))
 
 
 def estimate_subject_minimum(tags):
@@ -464,6 +464,7 @@ def build_advice_text(
     near_threshold_tags=None,
     translation_enabled=True,
     conflicts_enabled=True,
+    tag_info=None,
 ):
     lines = []
     related_map = related_map or {}
@@ -494,7 +495,7 @@ def build_advice_text(
         if language_tags:
             lines.append("[INNE] Do rozważenia: translation_request (" + ", ".join(language_tags) + ")")
     if conflicts_enabled:
-        warnings = find_conflict_warnings(tags)
+        warnings = find_conflict_warnings(tags, tag_info)
         if warnings:
             lines.append("[KONFLIKTY] Sprawdź: " + "; ".join(warnings))
     return "\n".join(lines) if lines else "Brak dodatkowych sugestii."
@@ -859,7 +860,7 @@ class SettingsDialog(tk.Toplevel):
 class DanbooruTaggerApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Danbooru Tagger v0.7.2")
+        self.title(f"Danbooru Tagger v{APP_VERSION}")
         self.geometry("1060x890")
         self.minsize(840, 700)
         self.settings = load_settings()
@@ -869,6 +870,10 @@ class DanbooruTaggerApp(tk.Tk):
         self.model_device_name = None
         self.busy = False
         self.last_result_tags = []
+        self.last_confidences = {}
+        self.last_image_sha256 = None
+        self.last_feedback_context = {}
+        self.last_analysis_thresholds = {}
         self.last_activity = time.monotonic()
         self.api_key = load_secret(API_KEY_PATH)
         self.danbooru = DanbooruClient(
@@ -895,7 +900,7 @@ class DanbooruTaggerApp(tk.Tk):
         header = ttk.Frame(root)
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(1, weight=1)
-        ttk.Label(header, text="Danbooru Tagger v0.7.2", font=("Segoe UI", 16, "bold")).grid(
+        ttk.Label(header, text=f"Danbooru Tagger v{APP_VERSION}", font=("Segoe UI", 16, "bold")).grid(
             row=0, column=0, sticky="w"
         )
         self.refresh_api_btn = ttk.Button(
@@ -904,7 +909,11 @@ class DanbooruTaggerApp(tk.Tk):
         self.refresh_api_btn.grid(row=0, column=2, sticky="e", padx=(0, 8))
         self.copy_all_btn = ttk.Button(header, text="Kopiuj ALL", command=self.copy_all, state="disabled")
         self.copy_all_btn.grid(row=0, column=3, sticky="e", padx=(0, 8))
-        ttk.Button(header, text="⚙ Ustawienia", command=self.open_settings).grid(row=0, column=4, sticky="e")
+        self.feedback_btn = ttk.Button(
+            header, text="Zapisz korektę", command=self.save_feedback, state="disabled"
+        )
+        self.feedback_btn.grid(row=0, column=4, sticky="e", padx=(0, 8))
+        ttk.Button(header, text="⚙ Ustawienia", command=self.open_settings).grid(row=0, column=5, sticky="e")
 
         choose = ttk.Frame(root)
         choose.grid(row=1, column=0, sticky="ew", pady=(16, 6))
@@ -1053,10 +1062,14 @@ class DanbooruTaggerApp(tk.Tk):
             undo=False,
         )
         text.grid(row=text_row, column=0, sticky="nsew")
-        text.configure(state="disabled")
+        text.bind("<KeyRelease>", self._tag_editor_changed, add="+")
+        text.bind("<<Paste>>", self._tag_editor_changed, add="+")
+        text.bind("<<Cut>>", self._tag_editor_changed, add="+")
         self.text_widgets[key] = text
 
     def choose_image(self):
+        if self.busy:
+            return
         path = filedialog.askopenfilename(
             title="Wybierz obraz",
             filetypes=[("Obrazy", "*.png *.jpg *.jpeg *.webp *.bmp"), ("Wszystkie pliki", "*.*")],
@@ -1069,6 +1082,11 @@ class DanbooruTaggerApp(tk.Tk):
             return
         self.image_path = Path(path)
         self.last_result_tags = []
+        self.last_confidences = {}
+        self.last_image_sha256 = None
+        self.last_feedback_context = {}
+        self.last_analysis_thresholds = {}
+        self.feedback_btn.configure(state="disabled")
         self.refresh_api_btn.configure(state="disabled")
         self.path_var.set(str(self.image_path))
         self.source_var.set("")
@@ -1147,10 +1165,8 @@ class DanbooruTaggerApp(tk.Tk):
 
     def set_text(self, key, value):
         widget = self.text_widgets[key]
-        widget.configure(state="normal")
         widget.delete("1.0", "end")
         widget.insert("1.0", value)
-        widget.configure(state="disabled")
 
     def _bucket_text(self, key):
         return self.text_widgets[key].get("1.0", "end-1c").strip()
@@ -1161,6 +1177,71 @@ class DanbooruTaggerApp(tk.Tk):
         self.clipboard_append(text)
         self.update_idletasks()
         self.status_var.set(f"Skopiowano {key.upper()} do schowka.")
+
+    def _tag_editor_changed(self, _event=None):
+        if self.last_result_tags and not self.busy:
+            self.feedback_btn.configure(state="normal")
+
+    def save_feedback(self):
+        """Open one editor for the entire reviewed tag list, independent of buckets."""
+        if self.busy or not self.last_image_sha256 or not self.last_result_tags:
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title("Zapisz korektę — końcowe tagi")
+        dialog.transient(self)
+        dialog.geometry("790x340")
+        dialog.minsize(500, 250)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
+
+        ttk.Label(
+            dialog,
+            text="Wklej jedną końcową listę tagów z audytu. Nie dziel jej na HIGH / MEDIUM / LOWEST.",
+            wraplength=750,
+        ).grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 5))
+        editor = tk.Text(dialog, wrap="word", font=("Consolas", 10), undo=True)
+        editor.grid(row=1, column=0, sticky="nsew", padx=12, pady=5)
+        # Start from all currently visible tags, but compare against the immutable
+        # initial model result when the review is saved.
+        editor.insert("1.0", " ".join(dict.fromkeys(
+            tag for key in ("high", "medium", "low")
+            for tag in self._bucket_text(key).split()
+        )))
+        editor.focus_set()
+        footer = ttk.Frame(dialog)
+        footer.grid(row=2, column=0, sticky="ew", padx=12, pady=(5, 12))
+        footer.columnconfigure(0, weight=1)
+
+        def commit_review():
+            if self.busy or not self.last_result_tags:
+                return
+            try:
+                reviewed_text = editor.get("1.0", "end-1c")
+                record = build_feedback_record(
+                    None, self.last_result_tags,
+                    reviewed_tags_text=reviewed_text,
+                    tag_scores=self.last_confidences,
+                    thresholds=self.last_analysis_thresholds,
+                    app_version=APP_VERSION, model_id=MODEL_ID,
+                    image_digest=self.last_image_sha256,
+                    analysis=self.last_feedback_context,
+                )
+                path = append_feedback(FEEDBACK_PATH, record)
+            except (OSError, ValueError, TypeError) as exc:
+                messagebox.showerror("Błąd zapisu korekty", str(exc), parent=dialog)
+                return
+            dialog.destroy()
+            self.feedback_btn.configure(state="disabled")
+            self.status_var.set(
+                f"Zapisano lokalnie: {path.parent.name}/{path.name} "
+                f"(dodano {len(record['added'])}, usunięto {len(record['removed'])})."
+            )
+            self._activity_event()
+
+        ttk.Button(footer, text="Anuluj", command=dialog.destroy).grid(row=0, column=1, padx=(0, 8))
+        ttk.Button(footer, text="Zapisz korektę", command=commit_review).grid(row=0, column=2)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
 
     def copy_all(self):
         payload = build_copy_all_text(
@@ -1188,6 +1269,7 @@ class DanbooruTaggerApp(tk.Tk):
         )
         if busy:
             self.copy_all_btn.configure(state="disabled")
+            self.feedback_btn.configure(state="disabled")
 
     def analyze(self):
         if self.busy:
@@ -1203,6 +1285,11 @@ class DanbooruTaggerApp(tk.Tk):
             return
         self._activity_event()
         self.last_result_tags = []
+        self.last_confidences = {}
+        self.last_image_sha256 = None
+        self.last_feedback_context = {}
+        self.last_analysis_thresholds = {}
+        self.feedback_btn.configure(state="disabled")
         self.clear_outputs()
         self.set_advice("—")
         self.metrics_var.set("Model: — | GPU: — | Danbooru: — | Razem: —")
@@ -1272,9 +1359,13 @@ class DanbooruTaggerApp(tk.Tk):
             from PIL import Image
 
             self.set_stage("Wczytywanie obrazu...", 6)
-            with Image.open(self.image_path) as source_image:
+            # Hash the exact encoded bytes decoded by Pillow, while the image exists.
+            image_bytes = self.image_path.read_bytes()
+            image_digest = hashlib.sha256(image_bytes).hexdigest()
+            with Image.open(BytesIO(image_bytes)) as source_image:
                 width, height = source_image.size
                 image = source_image.convert("RGB")
+            del image_bytes
 
             artist_report, artist_seconds = self._blocked_artist_precheck(source_text)
             danbooru_time += artist_seconds
@@ -1307,21 +1398,21 @@ class DanbooruTaggerApp(tk.Tk):
 
             tagger, model_load_time = self._load_model()
             self.set_stage("GPU: PixAI analizuje obraz...", 48)
-            low_threshold = float(self.settings["low"])
+            analysis_thresholds = {key: float(self.settings[key]) for key in ("high", "medium", "low")}
+            analysis_categories = dict(self.settings["categories"])
+            low_threshold = analysis_thresholds["low"]
             near_threshold_enabled = bool(self.settings.get("near_threshold_suggestions", True))
             diagnostics_enabled = bool(self.settings.get("diagnostic_confidence_export", False))
-            # Optional diagnostic mode requests the widest available model output.
-            # This changes ONLY the return threshold, not model weights or the
-            # thresholds used to produce the three visible output buckets.
-            model_threshold = (0.0 if diagnostics_enabled else
-                               (max(0.05, low_threshold - 0.07)
-                                if near_threshold_enabled else low_threshold))
+            # Request the widest model output for opt-in feedback v2. Only the
+            # normal visible thresholds and capped suggestions reach Danbooru.
+            model_threshold = 0.0
             gpu_start = time.perf_counter()
             raw = tagger(image, threshold=model_threshold)
             gpu_time = time.perf_counter() - gpu_start
             results = raw.get("results", raw)
 
-            all_items = flatten_scores(results, self.settings["categories"])
+            raw_scores = raw_scores_by_category(results)
+            all_items = flatten_scores(raw_scores, analysis_categories)
             diagnostic_note = ""
             if diagnostics_enabled:
                 try:
@@ -1334,6 +1425,7 @@ class DanbooruTaggerApp(tk.Tk):
                     )
                 except (OSError, ValueError) as diag_error:
                     diagnostic_note = f"[DIAGNOSTYKA] Eksport nieudany: {diag_error}"
+            auto_filtered = [tag for tag, _ in all_items if tag in AUTO_TAGS]
             all_items = hide_resolution_autotags(all_items)
             near_items = select_near_threshold_candidates(
                 all_items, low_threshold, margin=0.07, limit=8,
@@ -1341,6 +1433,7 @@ class DanbooruTaggerApp(tk.Tk):
             ) if near_threshold_enabled else []
             items = [(tag, score) for tag, score in all_items if score >= low_threshold]
 
+            cleanup_input_tags = [tag for tag, _ in items]
             cleanup_report = None
             if self.settings.get("danbooru_cleanup", True):
                 self.set_stage("Danbooru: aliasy, deprecated i implications...", 70)
@@ -1352,6 +1445,9 @@ class DanbooruTaggerApp(tk.Tk):
                 )
                 danbooru_time += time.perf_counter() - api_start
 
+            cleanup_output_tags = [tag for tag, _ in items]
+            auto_filtered.extend(tag for tag, _ in items if tag in AUTO_TAGS)
+            items = hide_resolution_autotags(items)
             self.set_stage("Postprocessing: blacklista i reguły...", 82)
             items, blacklist_removed = apply_user_blacklist(items, self.settings.get("blacklist", []))
             items, rule_removed = apply_deterministic_rules(items)
@@ -1373,6 +1469,7 @@ class DanbooruTaggerApp(tk.Tk):
                 self.settings.get("character_context_checks", True),
                 self.settings.get("greyscale_warnings", True),
                 bool(near_items),
+                self.settings.get("conflict_warnings", True) and "original" in final_tags,
             ))
             if needs_tag_info:
                 self.set_stage("Danbooru: sanity check tagów i postaci...", 88)
@@ -1410,7 +1507,7 @@ class DanbooruTaggerApp(tk.Tk):
             if self.settings.get("character_context_checks", True) and tag_info:
                 trusted_count_tags = [
                     tag for tag, score in items
-                    if score >= float(self.settings["medium"])
+                    if score >= analysis_thresholds["medium"]
                 ]
                 coverage = find_character_coverage(
                     final_tags, tag_info, count_tags=trusted_count_tags
@@ -1464,6 +1561,7 @@ class DanbooruTaggerApp(tk.Tk):
                 near_threshold_tags=near_threshold_tags,
                 translation_enabled=bool(self.settings.get("suggest_translation_request", True)),
                 conflicts_enabled=bool(self.settings.get("conflict_warnings", True)),
+                tag_info=tag_info,
             )
 
             # Advisory only: preserve tags when two dated sources disagree.
@@ -1490,8 +1588,8 @@ class DanbooruTaggerApp(tk.Tk):
             self.set_stage("Przygotowuję wyniki...", 96)
             buckets = split_by_confidence(
                 items,
-                float(self.settings["high"]),
-                float(self.settings["medium"]),
+                analysis_thresholds["high"],
+                analysis_thresholds["medium"],
                 low_threshold,
             )
             rendered = {key: " ".join(tags) for key, tags in buckets.items()}
@@ -1516,8 +1614,38 @@ class DanbooruTaggerApp(tk.Tk):
             elif artist_report.get("status") == "not_found" and source_text:
                 artist_note = " Artist nieznany w bazie Danbooru."
 
+            report = cleanup_report or {}
+            feedback_context = {
+                "model_return_threshold": model_threshold,
+                "raw_scores_by_category": raw_scores,
+                "enabled_categories": analysis_categories,
+                "auto_filtered_tags": sorted(set(auto_filtered)),
+                "below_lowest_tags": [tag for tag, score in all_items if score < low_threshold],
+                "cleanup_input_tags": cleanup_input_tags,
+                "cleanup_output_tags": cleanup_output_tags,
+                "deprecated_removed": report.get("deprecated_removed", []),
+                "implied_removed": report.get("implied_removed", []),
+                "alias_replacements": report.get("alias_replacements", 0),
+                "blacklist_removed": blacklist_removed,
+                "rule_removed": rule_removed,
+                "near_threshold_tags": near_threshold_tags,
+                "related_characters": related_map,
+                "cooccurring_characters": cooccurrence_map,
+                "unknown_tags": unknown_tags,
+                "greyscale_tags": greyscale_tags,
+                "conflict_warnings": find_conflict_warnings(final_tags, tag_info) if self.settings.get("conflict_warnings", True) else [],
+                "copyright_warnings": copyright_warnings,
+                "translation_suggestions": suggested_translation_request(final_tags) if self.settings.get("suggest_translation_request", True) else [],
+                "character_coverage": coverage,
+                "timings_seconds": {"model": model_load_time, "gpu": gpu_time, "danbooru": danbooru_time, "total": total_time},
+            }
+
             def finish():
                 self.last_result_tags = list(final_tags)
+                self.last_confidences = {tag: float(score) for tag, score in items}
+                self.last_image_sha256 = image_digest
+                self.last_analysis_thresholds = analysis_thresholds
+                self.last_feedback_context = feedback_context
                 for key, text in rendered.items():
                     self.set_text(key, text)
                 count = sum(len(v) for v in buckets.values())
@@ -1531,10 +1659,11 @@ class DanbooruTaggerApp(tk.Tk):
                 self.status_var.set(status)
                 self.metrics_var.set(
                     f"Model: {model_load_time:.2f} s | GPU: {gpu_time:.2f} s | "
-                    f"Danbooru: {danbooru_time:.2f} s (JSON {stats['cache_hits']} / SQLite {stats['offline_hits']} / API {stats['api_requests']}) | "
+                    f"Danbooru: {danbooru_time:.2f} s (JSON {stats['cache_hits']} / SQLite rekordy {stats['offline_hits']} / API {stats['api_requests']}) | "
                     f"Razem: {total_time:.2f} s"
                 )
                 self.copy_all_btn.configure(state="normal" if count else "disabled")
+                self.feedback_btn.configure(state="normal" if count else "disabled")
                 self.last_activity = time.monotonic()
 
             self.after(0, finish)
@@ -1543,19 +1672,19 @@ class DanbooruTaggerApp(tk.Tk):
             (APP_DIR / "error.log").write_text(details, encoding="utf-8")
             total_time = time.perf_counter() - total_start
 
-            def fail():
+            def fail(error_message=str(exc)):
                 self.set_busy(False)
                 self.progress["value"] = 0
                 stats = self.danbooru.run_stats()
                 self.metrics_var.set(
                     f"Model: {model_load_time:.2f} s | GPU: {gpu_time:.2f} s | "
-                    f"Danbooru: {danbooru_time:.2f} s (JSON {stats['cache_hits']} / SQLite {stats['offline_hits']} / API {stats['api_requests']}) | "
+                    f"Danbooru: {danbooru_time:.2f} s (JSON {stats['cache_hits']} / SQLite rekordy {stats['offline_hits']} / API {stats['api_requests']}) | "
                     f"Razem: {total_time:.2f} s"
                 )
                 self.status_var.set("Błąd analizy. Szczegóły zapisano w error.log.")
                 messagebox.showerror(
                     "Błąd",
-                    f"Nie udało się przeanalizować obrazu.\n\n{exc}\n\nSzczegóły: error.log",
+                    f"Nie udało się przeanalizować obrazu.\n\n{error_message}\n\nSzczegóły: error.log",
                 )
             self.after(0, fail)
 
