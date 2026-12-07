@@ -13,7 +13,9 @@ Windows desktop application for tagging anime-style images with **PixAI Tagger v
 ## Features
 
 - Three editable confidence groups: **HIGH**, **MEDIUM**, and **LOWEST**; configurable thresholds, blacklist, and tag copying.
-- **Development v0.7.3:** after analysis click **Zapisz korektę**, paste one complete final tag list from your review into a single dialog and save. No manual HIGH/MEDIUM/LOWEST mapping is required. A local `feedback/corrections.jsonl` record contains the image SHA-256, original tags/confidences, reviewed tags and differences; no image bytes or local file paths are stored or uploaded.
+- **Local feedback (v0.7.4):** after analysis click **Zapisz korektę**, paste one complete final tag list and save. No manual HIGH/MEDIUM/LOWEST mapping is required. The opt-in `feedback/corrections.jsonl` schema v2 stores the original and reviewed tags, image SHA-256, raw scores by category (including below LOWEST), filtering stages, suggestions and timings. No image bytes, local image paths or account credentials are stored in the feedback record or uploaded. The correction can be saved after the analyzed image is deleted. Existing schema v1 records are retained.
+- Expanded advisory checks for conflicting tags, and suppression of automatically generated resolution/animation tags. The model weights and visible confidence thresholds are unchanged.
+- Known limitation: a saved correction cannot yet be edited in place. The application does not automatically retrain the model.
 - Local inference with PixAI Tagger v1.0; NVIDIA CUDA acceleration when available, with CPU fallback.
 - Danbooru metadata checks for tag existence, aliases, deprecated tags, and implications.
 - Character-variant suggestions, contextual warnings, and optional raw confidence exports.

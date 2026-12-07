@@ -14,7 +14,7 @@ CACHE_VERSION = 5
 CACHE_TTL_SECONDS = 24 * 60 * 60
 TAG_POSITIVE_TTL_SECONDS = 90 * 24 * 60 * 60
 TAG_NEGATIVE_TTL_SECONDS = 30 * 24 * 60 * 60
-USER_AGENT = "DanbooruTagger/0.7.2 (local personal tagging helper)"
+USER_AGENT = "DanbooruTagger/0.7.4 (local personal tagging helper)"
 
 
 class DanbooruClient:
