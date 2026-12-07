@@ -1,0 +1,50 @@
+name: Release checks and Windows packages
+on:
+  push:
+    branches:
+      - dev/v0.7.3-feedback
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify-and-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: python -m pip install pytest Pillow
+      - run: python -m pytest -q
+      - name: Build release archives
+        shell: python
+        run: |
+          import hashlib, pathlib, zipfile
+          root = pathlib.Path('.')
+          version = '0.7.4'
+          names = ('app.pyw','feedback_store.py','quality_feedback.py','credential_store.py',
+                   'danbooru_client.py','offline_tags.py','quality_tools.py','DanbooruTagger.vbs',
+                   'VERSION.txt','README.txt','UPDATE-INSTRUKCJA.txt','LICENSE',
+                   '1_SETUP.cmd','2_SETUP_TAG_DATABASE.cmd','download_model.py','download_tag_db.py')
+          payload = {n: (root / n).read_bytes() for n in names}
+          for n, data in payload.items():
+              if n.endswith(('.py', '.pyw')):
+                  compile(data, n, 'exec')
+          assert b'APP_VERSION = "0.7.4"' in payload['app.pyw']
+          assert b"'schema_version': 2" in payload['feedback_store.py']
+          out = root / 'release-packages'
+          out.mkdir()
+          for kind, prefix in [('UPDATE', ''), ('FULL', 'DanbooruTagger/')]:
+              target = out / f'DanbooruTagger-v{version}-{kind}.zip'
+              with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+                  for name, data in payload.items():
+                      z.writestr(prefix + name, data)
+              with zipfile.ZipFile(target) as z:
+                  assert z.testzip() is None
+                  assert set(z.namelist()) == {prefix + n for n in names}
+              print(target.name, hashlib.sha256(target.read_bytes()).hexdigest())
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DanbooruTagger-v0.7.4-release-packages
+          path: release-packages/*.zip
+          if-no-files-found: error
